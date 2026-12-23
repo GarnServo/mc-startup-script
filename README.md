@@ -12,7 +12,7 @@
 1️⃣ Guided setup, from an empty folder to a running server  
 2️⃣ Downloads Paper, Fabric, NeoForge or vanilla for you, or uses the server you already have  
 3️⃣ Finds a suitable Java, or downloads one just for this server  
-4️⃣ Menu for settings, server updates and world backups  
+4️⃣ Menu for settings, server updates, backups and help for friends joining  
 5️⃣ Toggleable auto-restart with crash loop protection  
 6️⃣ Customisable or calculated JVM flags (+ RAM allocation + GUI)  
 7️⃣ Discord webhook integration  
@@ -29,7 +29,7 @@ Java is found automatically, or downloaded if none of your installed versions fi
 3. Double click the file, or run it from a terminal.
 4. On first use, the script downloads `core.ps1` and takes you through setup.
 
-After setup, starting the script launches the server. Press any key during the short countdown to open the menu instead, where you can change settings, update the server or back up the world. The same menu opens when the server stops, unless auto-restart is on.
+After setup, starting the script launches the server. Press any key during the short countdown to open the menu instead, where you can change settings, update the server, back it up or see how friends can join. The same menu opens when the server stops, unless auto-restart is on.
 
 With auto-restart on, press any key during the restart countdown to stop it from restarting.
 
@@ -63,6 +63,7 @@ No need to restart the script.
 - [X] Suggests how much RAM to use, based on total and free memory.
 - [X] Calculates JVM flags, accepts your own, or uses none.
 - [X] Asks about auto-restart, the server GUI and Discord notifications.
+- [X] Asks for the server's name, player limit, difficulty and whitelist. Your other `server.properties` settings are left alone.
 - [X] Shows a review, where individual settings can still be changed.
 - [X] Asks you to accept Mojang's EULA.
 ### Normal Startup
@@ -75,7 +76,15 @@ No need to restart the script.
 - [X] Auto-restart on: restarts after a countdown, which pauses for longer after 5 stops in 5 minutes.
 - [X] Auto-restart off: opens the menu.
 ### Backups
-- [X] Saves the world as a zip in `backups`. Offered before every server update. Old backups are never deleted automatically.
+- [X] Saves a zip in `backups`, with either the world or everything (world, plugins, mods and settings). Offered before every server update.
+- [X] Old backups are never deleted automatically.
+- [X] A full backup includes your Discord webhook URL, so don't share it.
+### Friends Joining
+- [X] Shows the address for this PC and your network, and the steps for forwarding the port on your router.
+- [X] Checks whether Windows Firewall or the whitelist will stop players. It never changes your firewall.
+- [X] Can look up your public address, only if you say yes. This asks api.ipify.org.
+
+New servers on recent Minecraft versions have the whitelist on, so nobody can join until you add them. That includes you. Type `whitelist add PlayerName` in the server window.
 
 ## Development
 Run the offline tests with:

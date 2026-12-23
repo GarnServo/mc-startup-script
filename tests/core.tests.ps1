@@ -142,19 +142,69 @@ try {
     $message = try { Save-Download -Url 'x' -Path (Join-Path $ServerRoot 'bad.jar') -Hash ('0' * 64) } catch { $_.Exception.Message }
     Assert-Equal 'bad checksum is refused' "$($message -like '*checksum*'),$(Test-Path 'bad.jar'),$(Test-Path 'bad.jar.part')" 'True,False,False'
 
-    # Backups
+    # server.properties
     Reset-Server
-    Assert-Equal 'no world, no backup' (Backup-World) 'False'
+    Assert-Equal 'missing file gives the default' (Get-ServerProperty 'motd' 'fallback') 'fallback'
+    Set-ServerProperty 'motd' 'First'
+    Assert-Equal 'setting creates the file' (Get-Content 'server.properties') 'motd=First'
+    $euro = [string][char]0x20AC
+    $original = [Text.Encoding]::UTF8.GetBytes("#comment $euro`nmax-players=20`nmotd=old`nlevel-name=caf$([char]0xE9)`nresource-pack=http\://x/y`n")
+    [IO.File]::WriteAllBytes((Join-Path $ServerRoot 'server.properties'), $original)
+    Set-ServerProperty 'motd' "A\B $euro"
+    $text = [IO.File]::ReadAllText((Join-Path $ServerRoot 'server.properties'), [Text.Encoding]::UTF8).Replace("`r`n", "`n")
+    Assert-Equal 'only the changed line differs' $text ([Text.Encoding]::UTF8.GetString($original).Replace('motd=old', 'motd=A\\B \u20ac'))
+    Assert-Equal 'escaped value reads back' (Get-ServerProperty 'motd' '') "A\B $euro"
+    Assert-Equal 'escaped colon is read' (Get-ServerProperty 'resource-pack' '') 'http://x/y'
+    Assert-Equal 'UTF-8 value is read' (Get-ServerProperty 'level-name' '') "caf$([char]0xE9)"
+    Assert-Equal 'similar names do not match' (Get-ServerProperty 'players' 'none') 'none'
+
+    # Game settings prompts
+    $script:answers = New-Object System.Collections.Generic.Queue[string]
+    function Read-Host { param($Prompt) if ($script:answers.Count) { return $script:answers.Dequeue() } return '' }
+    Reset-Server
+    Set-GameSettings
+    Assert-Equal 'Enter only records the whitelist' (Get-Content 'server.properties') 'white-list=true'
+    foreach ($a in 'My server', 'lots', '0', '8', '4', 'n') { $script:answers.Enqueue($a) }
+    Set-GameSettings
+    Assert-Equal 'answers are saved, bad numbers re-asked' ((Get-Content 'server.properties') -join ',') 'white-list=false,motd=My server,max-players=8,difficulty=hard'
+    Set-GameSettings
+    Assert-Equal 'Enter keeps saved answers' ((Get-Content 'server.properties') -join ',') 'white-list=false,motd=My server,max-players=8,difficulty=hard'
+
+    # Firewall
+    $script:rules = @()
+    function Get-NetFirewallProfile { param($Name) [pscustomobject]@{ Enabled = $script:firewallOn } }
+    function Get-NetFirewallApplicationFilter { param($Program) 'filter' }
+    function Get-NetFirewallRule { param([Parameter(ValueFromPipeline)]$InputObject) process { $script:rules } }
+    function New-Rule { param($Action, $Profiles, $Enabled = 'True') [pscustomobject]@{ Action = $Action; Profile = $Profiles; Enabled = $Enabled; Direction = 'Inbound' } }
+    $script:firewallOn = 'True'
+    Assert-Equal 'no firewall rule' (Get-FirewallState 'j' 'Private') 'NoRule'
+    $script:rules = @(New-Rule 'Allow' 'Domain, Private')
+    Assert-Equal 'allowed on this network type' "$(Get-FirewallState 'j' 'Private'),$(Get-FirewallState 'j' 'Public'),$(Get-FirewallState 'j' 'DomainAuthenticated')" 'Allowed,NoRule,Allowed'
+    $script:rules += New-Rule 'Block' 'Any'
+    Assert-Equal 'a block beats an allow' (Get-FirewallState 'j' 'Private') 'Blocked'
+    $script:rules = @(New-Rule 'Block' 'Any' 'False')
+    Assert-Equal 'disabled rules are ignored' (Get-FirewallState 'j' 'Private') 'NoRule'
+    $script:firewallOn = 'False'
+    Assert-Equal 'firewall off' (Get-FirewallState 'j' 'Private') 'Off'
+
+    # Backups
+    function Get-ZipEntries {
+        $zip = [IO.Compression.ZipFile]::OpenRead((Get-ChildItem 'backups\*.zip').FullName)
+        try { return ($zip.Entries.FullName | Sort-Object) -join ',' } finally { $zip.Dispose() }
+    }
+    Reset-Server
+    Assert-Equal 'no world, no world backup' (Backup-Server) 'False'
     Set-Content 'server.properties' 'level-name=my world'
-    foreach ($f in 'my world\level.dat', 'my world\session.lock', 'my world\region\r.0.0.mca', 'my world_nether\DIM-1\a.mca', 'world\other.dat') { New-File $f; Set-Content $f $f }
-    Assert-Equal 'backup succeeds' (Backup-World) 'True'
-    $zip = [IO.Compression.ZipFile]::OpenRead((Get-ChildItem 'backups\*.zip').FullName)
-    $entries = ($zip.Entries.FullName | Sort-Object) -join ','
-    $zip.Dispose()
-    Assert-Equal 'backup holds the configured world only' $entries 'my world/level.dat,my world/region/r.0.0.mca,my world_nether/DIM-1/a.mca'
-    $lock = [IO.File]::Open((Join-Path $ServerRoot 'my world\level.dat'), 'Open', 'ReadWrite', 'None')
+    foreach ($f in 'my world\level.dat', 'my world\session.lock', 'my world\region\r.0.0.mca', 'my world_nether\DIM-1\a.mca', 'plugins\x.jar', 'config\mod.toml', 'config\java\jdk\bin\java.exe', 'logs\latest.log', 'cache\c.jar', 'my world\logs\keep.txt') { New-File $f; Set-Content $f $f }
+    Assert-Equal 'world backup succeeds' (Backup-Server) 'True'
+    Assert-Equal 'world backup holds the configured world only' (Get-ZipEntries) 'my world/level.dat,my world/logs/keep.txt,my world/region/r.0.0.mca,my world_nether/DIM-1/a.mca'
     Remove-Item 'backups\*'
-    Assert-Equal 'locked world fails cleanly' "$(Backup-World),$(@(Get-ChildItem backups).Count)" 'False,0'
+    Set-Content $ConfigPath '{ broken'
+    Assert-Equal 'full backup succeeds even with a broken config' (Backup-Server -Everything) 'True'
+    Assert-Equal 'full backup skips Java, logs, caches and backups' (Get-ZipEntries) 'config/mod.toml,config/StartupScript.json,my world/level.dat,my world/logs/keep.txt,my world/region/r.0.0.mca,my world_nether/DIM-1/a.mca,plugins/x.jar,server.properties'
+    Remove-Item 'backups\*'
+    $lock = [IO.File]::Open((Join-Path $ServerRoot 'my world\level.dat'), 'Open', 'ReadWrite', 'None')
+    Assert-Equal 'locked world fails cleanly' "$(Backup-Server),$(@(Get-ChildItem backups).Count)" 'False,0'
     $lock.Dispose()
 }
 finally {

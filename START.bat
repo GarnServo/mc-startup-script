@@ -7,7 +7,7 @@ REM and other commands from Windows PowerShell. Clearing it restores the default
 set "PSModulePath="
 
 REM ============================================================
-REM  mc-startup-script launcher (v2.4.0)
+REM  mc-startup-script launcher (v2.5.0)
 REM  This file only bootstraps config\core.ps1, which holds all
 REM  the actual logic. Distribute just this .bat - it fetches the
 REM  core script itself on first run.

@@ -11,7 +11,7 @@
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$CoreVersion = 'v2.4.0'
+$CoreVersion = 'v2.5.0'
 $ConfigVersion = 3
 $RepoSlug = 'GarnServo/mc-startup-script'
 $UserAgent = "mc-startup-script/$($CoreVersion.TrimStart('v'))"
@@ -710,6 +710,176 @@ function Convert-RamToMB {
 }
 #endregion
 
+#region Game settings
+
+function Get-ServerProperty {
+    param([string]$Name, [string]$Default)
+    $path = Join-Path $ServerRoot 'server.properties'
+    if (-not (Test-Path $path)) { return $Default }
+    $value = $null
+    foreach ($line in [System.IO.File]::ReadAllLines($path, [System.Text.Encoding]::UTF8)) {
+        if ($line -cmatch "^\s*$([regex]::Escape($Name))\s*[=:]\s*(.*)$") { $value = $Matches[1] }
+    }
+    if ($null -eq $value) { return $Default }
+    return [regex]::Replace($value, '\\(?:u([0-9a-fA-F]{4})|(.))', {
+            param($m)
+            if ($m.Groups[1].Success) { return [string][char][Convert]::ToInt32($m.Groups[1].Value, 16) }
+            if ($m.Groups[2].Value -ceq 'n') { return "`n" }
+            return $m.Groups[2].Value
+        })
+}
+
+# Changes one setting and leaves every other line as it was. Latin-1 maps each
+# byte to one character, so text in any encoding survives the round trip.
+function Set-ServerProperty {
+    param([string]$Name, [string]$Value)
+    $path = Join-Path $ServerRoot 'server.properties'
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $escaped = [regex]::Replace($Value.Replace('\', '\\'), '[^\x20-\x7E]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+    $lines = @(if (Test-Path $path) { [System.IO.File]::ReadAllLines($path, $latin1) })
+    $found = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -cmatch "^\s*$([regex]::Escape($Name))\s*[=:]") { $lines[$i] = "$Name=$escaped"; $found = $true }
+    }
+    if (-not $found) { $lines += "$Name=$escaped" }
+    [System.IO.File]::WriteAllLines($path, [string[]]$lines, $latin1)
+}
+
+# Enter keeps the current value. Minecraft fills in any setting left out.
+function Set-GameSettings {
+    $name = Get-ServerProperty 'motd' 'A Minecraft Server'
+    $in = Read-Host "  Name shown in the server list [$name]"
+    if (-not [string]::IsNullOrWhiteSpace($in)) { Set-ServerProperty 'motd' $in.Trim() }
+
+    $players = Get-ServerProperty 'max-players' '20'
+    while ($true) {
+        $in = ([string](Read-Host "  Maximum players [$players]")).Trim()
+        if (-not $in) { break }
+        if ($in -match '^\d{1,4}$' -and [int]$in -ge 1) { Set-ServerProperty 'max-players' ([int]$in); break }
+        Write-Warn2 '  Enter a number of 1 or more.'
+    }
+
+    $levels = 'peaceful', 'easy', 'normal', 'hard'
+    $current = [Math]::Max(0, [array]::IndexOf($levels, (Get-ServerProperty 'difficulty' 'easy').ToLower()))
+    $choice = Read-Choice -Prompt 'Difficulty' -Options 'Peaceful', 'Easy', 'Normal', 'Hard' -Default $current
+    if ($choice -ne $current) { Set-ServerProperty 'difficulty' $levels[$choice] }
+
+    # Newer Minecraft versions turn the whitelist on when this is missing and
+    # older ones leave it off, so always write the answer.
+    $whitelist = (Get-ServerProperty 'white-list' 'true') -eq 'true'
+    $whitelist = Read-YesNo -Prompt 'Only let in players you approve (whitelist)?' -Default $whitelist
+    Set-ServerProperty 'white-list' $whitelist.ToString().ToLower()
+    if ($whitelist) { Write-WhitelistHelp }
+}
+
+function Write-WhitelistHelp {
+    Write-Host "  Nobody can join until you add them, and that includes you. While the server is" -ForegroundColor White
+    Write-Host "  running, type this in its window for each player:" -ForegroundColor White
+    Write-Host "    whitelist add PlayerName" -ForegroundColor Cyan
+}
+#endregion
+
+#region Joining
+
+# The network adapter that leads to the router, or $null when offline.
+function Get-LanConnection {
+    foreach ($adapter in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ($adapter.OperationalStatus -ne 'Up') { continue }
+        $ip = $adapter.GetIPProperties()
+        $gateway = $ip.GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and "$($_.Address)" -ne '0.0.0.0' } | Select-Object -First 1
+        $address = $ip.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
+        if ($gateway -and $address) {
+            return [PSCustomObject]@{ Address = "$($address.Address)"; Gateway = "$($gateway.Address)"; Index = $ip.GetIPv4Properties().Index }
+        }
+    }
+    return $null
+}
+
+# What Windows Firewall does with connections to this Java: Off, Allowed,
+# Blocked, NoRule, or Unknown when it can't be read. Reads only.
+function Get-FirewallState {
+    param([string]$JavaExe, [string]$Category)
+    try {
+        $firewallProfile = if ($Category -eq 'DomainAuthenticated') { 'Domain' } else { $Category }
+        if ("$((Get-NetFirewallProfile -Name $firewallProfile -ErrorAction Stop).Enabled)" -eq 'False') { return 'Off' }
+        $rules = @(Get-NetFirewallApplicationFilter -Program $JavaExe -ErrorAction SilentlyContinue | Get-NetFirewallRule |
+            Where-Object { "$($_.Enabled)" -eq 'True' -and "$($_.Direction)" -eq 'Inbound' -and "$($_.Profile)" -match "Any|$firewallProfile" })
+    }
+    catch { return 'Unknown' }
+    if ($rules | Where-Object { "$($_.Action)" -eq 'Block' }) { return 'Blocked' }   # a block beats any allow
+    if ($rules) { return 'Allowed' }
+    return 'NoRule'
+}
+
+function Show-JoinHelp {
+    param($Config)
+    Write-Section 'How friends can join' 'The server must be running for anyone to join.'
+    $port = Get-ServerProperty 'server-port' '25565'
+    $suffix = if ($port -eq '25565') { '' } else { ":$port" }   # Minecraft assumes 25565
+    $boundTo = Get-ServerProperty 'server-ip' ''
+    $lan = Get-LanConnection
+
+    Write-StatusRow 'On this PC' "$(if ($boundTo) { $boundTo } else { 'localhost' })$suffix" Cyan
+    if ($boundTo) {
+        Write-Warn2 "  server.properties has server-ip=$boundTo, so only that address works."
+        Write-Warn2 '  Clear server-ip unless you set it on purpose.'
+    }
+    if (-not $lan) {
+        Write-Warn2 '  This PC is not connected to a network, so nobody else can join.'
+        return
+    }
+    Write-StatusRow 'Same network' "$($lan.Address)$suffix" Cyan
+
+    if ((Get-ServerProperty 'white-list' '') -eq 'true') {
+        Write-Host ""
+        Write-Warn2 '  The whitelist is on.'
+        Write-WhitelistHelp
+    }
+
+    Write-Host ""
+    $category = try { "$((Get-NetConnectionProfile -InterfaceIndex $lan.Index -ErrorAction Stop).NetworkCategory)" } catch { 'Public' }
+    if ($category -eq 'Public') {
+        Write-Warn2 '  Windows treats this network as Public. If it is your home network, set it to'
+        Write-Warn2 '  Private first (Settings > Network & internet), then open this page again.'
+    }
+    switch (Get-FirewallState -JavaExe $Config.javaPath -Category $category) {
+        'Allowed' { Write-Good '  Windows Firewall lets other players reach this server.' }
+        'Off' { Write-Good '  Windows Firewall is off, so it will not stop other players.' }
+        'Blocked' {
+            Write-Bad '  Windows Firewall is blocking this server.'
+            Write-Host "  Search Start for 'Allow an app through Windows Firewall' and tick $category for:" -ForegroundColor White
+            Write-Host "    $($Config.javaPath)" -ForegroundColor DarkGray
+        }
+        'NoRule' {
+            Write-Warn2 '  Windows Firewall has not been told about this Java yet.'
+            Write-Host "  When Windows asks after the server starts, allow it on $category networks." -ForegroundColor White
+        }
+        default { Write-Warn2 '  Windows Firewall settings could not be read.' }
+    }
+
+    Write-Host ""
+    Write-Host '  For friends elsewhere, your router has to forward the port:' -ForegroundColor White
+    Write-Host "    1. Open your router's page, usually http://$($lan.Gateway)" -ForegroundColor White
+    Write-Host "    2. Forward TCP port $port to $($lan.Address), port $port" -ForegroundColor White
+    Write-Host '    3. Give your friends your public address' -ForegroundColor White
+    Write-Host '  Some internet providers share one address between homes. Forwarding cannot work' -ForegroundColor DarkGray
+    Write-Host '  there, so ask your provider for a public IPv4 address.' -ForegroundColor DarkGray
+    if ((Get-ServerProperty 'white-list' '') -ne 'true') {
+        Write-Warn2 '  Turn on the whitelist first (Settings > Game settings). Strangers scan for open servers.'
+    }
+    Write-Host ""
+    if (Read-YesNo -Prompt 'Look up your public address now? (asks api.ipify.org)' -Default $false) {
+        try {
+            $public = "$(Invoke-Api 'https://api.ipify.org')".Trim()
+            if ($public -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { throw 'unexpected reply' }
+            Write-StatusRow 'Public address' "$public$suffix" Cyan
+            Write-Host '  Only share it with people you trust. It can change when your router restarts.' -ForegroundColor DarkGray
+        }
+        catch { Write-Warn2 "  Could not look it up: $($_.Exception.Message)" }
+    }
+}
+#endregion
+
 #region Setup wizard
 
 # Returns the server's name (its jar, or the Forge version) and its type.
@@ -855,8 +1025,9 @@ function Edit-Settings {
         Write-Section 'Settings' 'Each change is saved straight away.'
         Show-ConfigSummary -Config $Config
         Write-Host ""
-        $choice = Read-Choice -Prompt 'Change which setting?' -Default 6 -Options @(
-            'Server file', 'Memory', 'JVM flags', 'Auto-restart (switch on/off)', 'Server GUI window (switch on/off)', 'Discord notifications', 'Done')
+        $choice = Read-Choice -Prompt 'Change which setting?' -Default 7 -Options @(
+            'Server file', 'Memory', 'JVM flags', 'Auto-restart (switch on/off)', 'Server GUI window (switch on/off)', 'Discord notifications',
+            'Game settings (name, players, difficulty, whitelist)', 'Done')
         Write-Host ""
         switch ($choice) {
             0 { Set-ServerSetting -Config $Config -Server (Select-Server) }
@@ -874,7 +1045,8 @@ function Edit-Settings {
             3 { $Config.autoRestart = -not $Config.autoRestart }
             4 { $Config.gui = -not $Config.gui }
             5 { Set-WebhookSetting -Config $Config }
-            6 { return }
+            6 { Set-GameSettings }
+            7 { return }
         }
         Save-Config -Config $Config
     }
@@ -900,12 +1072,12 @@ function Invoke-SetupWizard {
         jvmFlags      = $null   # null/empty = no extra flags
     }
 
-    Write-Section '1 / 5  Server file' 'Choose the server to run, or download one.'
+    Write-Section '1 / 6  Server file' 'Choose the server to run, or download one.'
     $server = Select-Server
     $config.serverJar = $server.Name
     $config.serverType = $server.Type.Type
 
-    Write-Section '2 / 5  Runtime check' 'Detecting server type, Minecraft version, and Java.'
+    Write-Section '2 / 6  Runtime check' 'Detecting server type, Minecraft version, and Java.'
     $versionInfo = Get-McVersionDetection -ServerType $server.Type -JarPath (Join-Path $ServerRoot $server.Name)
     $config.mcVersion = $versionInfo.Version
     Write-StatusRow 'Server type' $config.serverType
@@ -918,16 +1090,19 @@ function Invoke-SetupWizard {
     else { Write-Warn2 '  Minecraft version could not be detected from this jar.' }
     $config.javaPath = (Resolve-Java -McVersion $config.mcVersion -ServerJar $config.serverJar).Path
 
-    Write-Section '3 / 5  Memory' 'Choose how much RAM the server may use.'
+    Write-Section '3 / 6  Memory' 'Choose how much RAM the server may use.'
     Set-MemorySetting -Config $config
 
-    Write-Section '4 / 5  JVM flags' 'Choose how the garbage collector is tuned.'
+    Write-Section '4 / 6  JVM flags' 'Choose how the garbage collector is tuned.'
     Set-JvmFlagsSetting -Config $config
 
-    Write-Section '5 / 5  Server behavior' 'Set restart, GUI, and notification preferences.'
+    Write-Section '5 / 6  Server behavior' 'Set restart, GUI, and notification preferences.'
     $config.autoRestart = Read-YesNo -Prompt 'Auto-restart after a stop or crash?' -Default $false
     $config.gui = Read-YesNo -Prompt 'Enable the server GUI window?' -Default $false
     Set-WebhookSetting -Config $config
+
+    Write-Section '6 / 6  Game settings' 'Press Enter to keep a value. The rest are in server.properties.'
+    Set-GameSettings
 
     Write-Section 'Review' 'Confirm these settings before saving.'
     Show-ConfigSummary -Config $config
@@ -1087,27 +1262,47 @@ function Get-OptimalJvmPlan {
 #region Backups
 
 function Get-WorldFolders {
-    $level = 'world'
-    $properties = Join-Path $ServerRoot 'server.properties'
-    if ((Test-Path $properties) -and ([string](Get-Content $properties -Raw)) -match '(?m)^\s*level-name\s*=\s*(.+?)\s*$') { $level = $Matches[1] }
+    $level = Get-ServerProperty 'level-name' 'world'
     return $level, "${level}_nether", "${level}_the_end" | ForEach-Object { Join-Path $ServerRoot $_ } |
     Where-Object { Test-Path $_ -PathType Container }
 }
 
-# Zips the world into backups. Returns $true only when the archive is complete.
-function Backup-World {
+# Everything needed to rebuild the server. Leaves out what is recreated or
+# downloaded again, and the backups themselves.
+function Get-ServerFiles {
+    $javaFolder = Join-Path (Split-Path -Parent $ConfigPath) 'java\'
+    Get-ChildItem $ServerRoot -Force | Where-Object { $_.Name -notin 'backups', 'logs', 'crash-reports', 'cache' } | ForEach-Object {
+        if ($_.PSIsContainer) { Get-ChildItem $_.FullName -Recurse -File -Force } else { $_ }
+    } | Where-Object { -not $_.FullName.StartsWith($javaFolder, [StringComparison]::OrdinalIgnoreCase) }
+}
+
+# Asks what to back up. Returns $false only if a backup was wanted and failed.
+function Invoke-BackupMenu {
+    param([string]$SkipLabel)
+    switch (Read-Choice -Prompt 'Back up what?' -Options 'The world', 'Everything (world, plugins, mods and settings)', $SkipLabel) {
+        0 { return Backup-Server }
+        1 { return Backup-Server -Everything }
+        2 { return $true }
+    }
+}
+
+# Zips the server into backups. Returns $true only when the archive is complete.
+function Backup-Server {
+    param([switch]$Everything)
     $folders = @(Get-WorldFolders)
-    if ($folders.Count -eq 0) {
+    if (-not $Everything -and $folders.Count -eq 0) {
         Write-Warn2 '  There is no world to back up yet.'
         return $false
     }
+
     $backupDir = Join-Path $ServerRoot 'backups'
-    $target = Join-Path $backupDir ("world-{0}.zip" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $target = Join-Path $backupDir ("{0}-{1}.zip" -f $(if ($Everything) { 'server' } else { 'world' }), (Get-Date -Format 'yyyyMMdd-HHmmss'))
     $partial = "$target.part"
     $zip = $null
     try {
         [void](New-Item -ItemType Directory -Path $backupDir -Force)
-        $files = @($folders | ForEach-Object { Get-ChildItem $_ -Recurse -File -Force } | Where-Object { $_.Name -ne 'session.lock' })
+        $files = @($(if ($Everything) { Get-ServerFiles } else { $folders | ForEach-Object { Get-ChildItem $_ -Recurse -File -Force } }) |
+            Where-Object { $_.Name -ne 'session.lock' })
         $totalBytes = [long]($files | Measure-Object Length -Sum).Sum
         try { $freeBytes = (New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot($ServerRoot))).AvailableFreeSpace }
         catch { $freeBytes = [long]::MaxValue }   # network paths have no DriveInfo
@@ -1130,10 +1325,17 @@ function Backup-World {
         }
         $zip.Dispose()
         $zip = $null
+        $hasWebhook = (Test-Path $ConfigPath) -and (Get-Content $ConfigPath -Raw) -match '"webhookUrl"\s*:\s*"h'
         Move-Item $partial $target
         Write-Host ""
         Write-Good "  Backup saved: backups\$(Split-Path -Leaf $target) ($([Math]::Ceiling((Get-Item $target).Length / 1MB))M)"
-        Write-Host "  To restore it, stop the server, move the world folder away, and unzip into this folder." -ForegroundColor DarkGray
+        if ($Everything) {
+            Write-Host "  To restore it, unzip into a new empty folder and run START.bat there." -ForegroundColor DarkGray
+            if ($hasWebhook) { Write-Warn2 '  It includes your Discord webhook URL, so do not share this file.' }
+        }
+        else {
+            Write-Host "  To restore it, stop the server, move the world folder away, and unzip into this folder." -ForegroundColor DarkGray
+        }
         return $true
     }
     catch {
@@ -1465,8 +1667,8 @@ function Update-Config {
 
 function Update-Server {
     param($Config)
-    if ((Get-WorldFolders) -and (Read-YesNo -Prompt 'Back up the world first?' -Default $true)) {
-        if (-not (Backup-World) -and -not (Read-YesNo -Prompt 'Continue without a backup?' -Default $false)) { return }
+    if ((Get-WorldFolders) -and -not (Invoke-BackupMenu -SkipLabel 'Nothing, continue without a backup')) {
+        if (-not (Read-YesNo -Prompt 'Continue without a backup?' -Default $false)) { return }
     }
     $server = Install-Server -CurrentVersion $Config.mcVersion
     if (-not $server) { return }
@@ -1483,15 +1685,16 @@ function Show-MainMenu {
         Show-ConfigSummary -Config $Config
         Write-Host ""
         $choice = Read-Choice -Prompt 'Choose an option' -Default $Default -Options @(
-            'Start the server', 'Settings', 'Update or change the server', 'Back up the world', 'Open the server folder', 'Exit')
+            'Start the server', 'Settings', 'Update or change the server', 'Back up', 'How friends can join', 'Open the server folder', 'Exit')
         Write-Host ""
         switch ($choice) {
             0 { return }
             1 { Edit-Settings -Config $Config }
             2 { Update-Server -Config $Config }
-            3 { [void](Backup-World) }
-            4 { Invoke-Item $ServerRoot }
-            5 { exit 0 }
+            3 { [void](Invoke-BackupMenu -SkipLabel 'Cancel') }
+            4 { Show-JoinHelp -Config $Config }
+            5 { Invoke-Item $ServerRoot }
+            6 { exit 0 }
         }
     }
 }
@@ -1547,7 +1750,7 @@ while ($true) {
 
     $restartCount++
     if (-not $config.autoRestart) {
-        Show-MainMenu -Config $config -Default 5
+        Show-MainMenu -Config $config -Default 6
         Invoke-SelfUpdateCheck -Interactive
         continue
     }
