@@ -1,9 +1,13 @@
 @echo off
 setlocal
-title Checking dependencies...
+title mc-startup-script
+
+REM PowerShell 7 passes its own module path down, which hides Get-FileHash
+REM and other commands from Windows PowerShell. Clearing it restores the default.
+set "PSModulePath="
 
 REM ============================================================
-REM  mc-startup-script launcher (v2.3.5)
+REM  mc-startup-script launcher (v2.4.0)
 REM  This file only bootstraps config\core.ps1, which holds all
 REM  the actual logic. Distribute just this .bat - it fetches the
 REM  core script itself on first run.

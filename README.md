@@ -9,28 +9,31 @@
 </div>
 
 ## Features
-1️⃣ Guided setup to ensure the server has all it needs  
-2️⃣ Toggleable auto-restart   
-3️⃣ Customisable JVM flags (+ RAM allocation + GUI)   
-4️⃣ (Optional) Calculated JVM flags based on hardware, Java version, and RAM allocation  
-5️⃣ Auto-generate EULA  
-6️⃣ Automatic Java detection/selection  
+1️⃣ Guided setup, from an empty folder to a running server  
+2️⃣ Downloads Paper, Fabric, NeoForge or vanilla for you, or uses the server you already have  
+3️⃣ Finds a suitable Java, or downloads one just for this server  
+4️⃣ Menu for settings, server updates and world backups  
+5️⃣ Toggleable auto-restart with crash loop protection  
+6️⃣ Customisable or calculated JVM flags (+ RAM allocation + GUI)  
 7️⃣ Discord webhook integration  
 8️⃣ Auto-updates with latest version from GitHub  
-
 ## Requirements
 - Windows OS
 - Windows PowerShell 5.1
-- Java 8 or newer, depending on the Minecraft version
+- An internet connection for setup and downloads
 
+Java is found automatically, or downloaded if none of your installed versions fit.
 ## How to Use
 1. Download the script's [latest `START.BAT` release](https://github.com/GarnServo/mc-startup-script/releases/latest) (ensure it is saved as a '.bat').
-2. Place it in your Minecraft server's root directory.
-3. Run the script by either double clicking the file, or executing via CMD.
-4. Upon first use, the script will automatically download `core.ps1` and run you through the configuration prompts.
+2. Place it in your Minecraft server's folder, or in a new empty folder.
+3. Double click the file, or run it from a terminal.
+4. On first use, the script downloads `core.ps1` and takes you through setup.
 
-The first run creates `config/StartupScript.json`. It can be edited directly for advanced options such as custom JVM flags or webhook text.
+After setup, starting the script launches the server. Press any key during the short countdown to open the menu instead, where you can change settings, update the server or back up the world. The same menu opens when the server stops, unless auto-restart is on.
 
+With auto-restart on, press any key during the restart countdown to stop it from restarting.
+
+Settings are stored in `config/StartupScript.json`. You can also edit that file directly for custom JVM flags or webhook text.
 Older v1 installations using `config/StartupScript.conf` are imported automatically when v2 starts. The original file is left untouched as a backup.
 
 To apply configuration changes while the script is still running (i.e. console is still open), simply restart the Minecraft server.  
@@ -55,29 +58,29 @@ No need to restart the script.
 
 ## Functionality
 ### First Launch/Initial Setup
-- [X] Prompts user for server .jar filename. Checks if the file exists.
-- [X] Prompts user to allocate initial and maximum RAM for the server. Checks if entry is a valid value. 
-- [X] Queries user whether the server should auto-restart or not.
-- [X] Queries user whether server should use pre-configured JVM arguments. Regardless of result, will generate file for flag storage.
-- [X] Queries user whether to launch with GUI.
-- [X] Queries user whether to use Discord webhooks. If yes, user inputs webhook URL.
-- [X] Lets user confirm choices. If confirmed, continue to normal startup. If rejected, will restart initial configuration.
-- [X] Stores configuration in `/config/StartupScript.json`.
-- [X] Generates auto-accepted EULA.
+- [X] Lists the servers in the folder, or downloads one. Downloads are checked against the project's published checksum. Fabric doesn't publish one for its server jar.
+- [X] Detects the Minecraft version and picks a suitable Java. A downloaded Java is kept in `config/java` and doesn't affect other programs.
+- [X] Suggests how much RAM to use, based on total and free memory.
+- [X] Calculates JVM flags, accepts your own, or uses none.
+- [X] Asks about auto-restart, the server GUI and Discord notifications.
+- [X] Shows a review, where individual settings can still be changed.
+- [X] Asks you to accept Mojang's EULA.
 ### Normal Startup
 - [X] Checks for updates to this script.
-- [X] Checks for config folder, config file, and sets restart counter. If config is missing, reverts back to initial setup.
-- [X] Checks for EULA, if non-existent, creates accepted eula.txt.
-- [X] Reads the JSON configuration and validates the selected Java runtime.
-- [X] Displays configuration to user and initialises the server.
-- [X] Uses built-in JVM defaults, with an optional `jvmFlags` override in the JSON configuration.
-- [X] Checks auto-restart config to decide launch path.
-#### Auto-Restart Enabled
-- [X] Launches server, changes console title to the configurable title + restart count, and (if configured) sends Discord message.
-- [X] Upon crash or restart, increments the restart counter, reloads configuration + JVM flags, and (if configured) sends Discord message.
-#### Auto-Restart Disabled
-- [X] Launches server and changes console title to the configurable title, and (if configured) sends Discord message.
-- [X] Upon crash or restart, prompts user whether to restart or exit, and (if configured) sends Discord message.  
+- [X] Follows a renamed server jar or moved Java without losing other settings.
+- [X] Displays configuration to user and starts the server.
+- [X] Reloads the configuration each time the server restarts.
+### When the Server Stops
+- [X] Sends a Discord message, if configured, that tells a crash from a normal stop.
+- [X] Auto-restart on: restarts after a countdown, which pauses for longer after 5 stops in 5 minutes.
+- [X] Auto-restart off: opens the menu.
+### Backups
+- [X] Saves the world as a zip in `backups`. Offered before every server update. Old backups are never deleted automatically.
 
+## Development
+Run the offline tests with:
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\core.tests.ps1
+```
 ## License
 [GNU GPLv3](https://choosealicense.com/licenses/gpl-3.0/)
