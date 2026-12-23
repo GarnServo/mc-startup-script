@@ -11,7 +11,7 @@
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$CoreVersion = 'v2.3.4'
+$CoreVersion = 'v2.3.5'
 $ConfigVersion = 3
 $RepoSlug = 'GarnServo/mc-startup-script'
 
@@ -150,9 +150,19 @@ function Get-FallbackJavaMajor {
     if ($maj -eq 1 -and $min -eq 19) { return 17 }
     if ($maj -eq 1 -and $min -eq 18) { return 17 }
     if ($maj -eq 1 -and $min -eq 17) { return 17 }
-    if ($maj -eq 1 -and $min -eq 16 -and $pat -ge 5) { return 16 }
-    if ($maj -eq 1 -and $min -ge 12 -and $min -le 16) { return 11 }
     return 8
+}
+
+# Newest Java that older servers are known to run on. $null means no limit.
+# Only drives a warning, because some builds do run on newer Java.
+function Get-MaxJavaMajor {
+    param([string]$McVersion, [string]$ServerJar)
+    if ($McVersion -notmatch '^1\.(\d+)') { return $null }
+    $minor = [int]$Matches[1]
+    if ($minor -ge 17) { return $null }
+    if ($ServerJar -notmatch '(?i)forge') { return 16 }
+    if ($minor -le 12) { return 8 }
+    return 11
 }
 
 function Get-RequiredJavaMajor {
@@ -162,7 +172,10 @@ function Get-RequiredJavaMajor {
     try {
         $cache = @()
         if (Test-Path $JavaRequirementsCachePath) {
-            $cache = @(Get-Content $JavaRequirementsCachePath -Raw | ConvertFrom-Json)
+            # Windows PowerShell emits a JSON array as one object, so assign it
+            # before filtering. Entries without a version are from that old bug.
+            $parsed = Get-Content $JavaRequirementsCachePath -Raw | ConvertFrom-Json
+            $cache = @($parsed | Where-Object { $_.version })
             $cached = $cache | Where-Object { $_.version -eq $McVersion } | Select-Object -First 1
             if ($cached -and [int]$cached.majorVersion -gt 0) { return [int]$cached.majorVersion }
         }
@@ -218,21 +231,34 @@ function Get-McVersionFromJar {
     catch { return $null }
 }
 
+# Modern Forge and NeoForge installs have no runnable jar. They launch from an
+# argument file in libraries, and run.bat names the active one.
+function Get-ForgeInstall {
+    if (-not (Test-Path (Join-Path $ServerRoot 'user_jvm_args.txt'))) { return $null }
+    $argFiles = @(Get-ChildItem -Path (Join-Path $ServerRoot 'libraries') -Filter 'win_args.txt' -File -Recurse -ErrorAction SilentlyContinue)
+    if ($argFiles.Count -eq 0) { return $null }
+
+    $active = $null
+    $runBat = Join-Path $ServerRoot 'run.bat'
+    if (Test-Path $runBat) {
+        $runText = ([string](Get-Content $runBat -Raw)).Replace('/', '\')
+        $prefixLength = $ServerRoot.TrimEnd('\').Length + 1
+        $active = $argFiles | Where-Object { $runText.Contains($_.FullName.Substring($prefixLength)) } | Select-Object -First 1
+    }
+    if (-not $active) {
+        # Pad the numbers so 47.10.0 sorts above 47.2.0.
+        $active = $argFiles | Sort-Object { [regex]::Replace($_.Directory.Name, '\d+', { param($m) $m.Value.PadLeft(8, '0') }) } -Descending | Select-Object -First 1
+    }
+
+    $loader = if ($active.FullName -match '\\neoforged\\') { 'NeoForge' } else { 'Forge' }
+    return @{ Type = 'forge'; ArgFile = $active.FullName; Name = "$loader $($active.Directory.Name)" }
+}
+
 function Get-ServerType {
     param([string]$JarPath)
-    $name = Split-Path -Leaf $JarPath
-
-    # Forge and NeoForge expose their launch arguments in libraries.
-    $argFile = Get-ChildItem -Path (Join-Path $ServerRoot 'libraries') -Filter '*win_args.txt' -Recurse -ErrorAction SilentlyContinue |
-    Select-Object -First 1
-    if ($argFile -and (Test-Path (Join-Path $ServerRoot 'user_jvm_args.txt'))) {
-        return @{ Type = 'forge'; ArgFile = $argFile.FullName }
-    }
-
-    if ($name -match '(?i)fabric-server-launch') {
+    if ((Split-Path -Leaf $JarPath) -match '(?i)^fabric-server') {
         return @{ Type = 'fabric'; ArgFile = $null }
     }
-
     return @{ Type = 'plain'; ArgFile = $null }
 }
 
@@ -257,14 +283,25 @@ function Get-McVersionDetection {
             if ((Split-Path -Leaf $JarPath) -match 'mc\.(\d+\.\d+(\.\d+)?)') {
                 return [PSCustomObject]@{ Version = $Matches[1]; Source = 'filename' }
             }
+            # fabric-server-launch.jar starts the vanilla jar beside it.
+            $vanillaJar = 'server.jar'
+            $properties = Join-Path $ServerRoot 'fabric-server-launcher.properties'
+            if ((Test-Path $properties) -and ([string](Get-Content $properties -Raw)) -match '(?m)^\s*serverJar\s*=\s*(.+?)\s*$') { $vanillaJar = $Matches[1] }
+            $v = Get-McVersionFromJar -JarPath (Join-Path $ServerRoot $vanillaJar)
+            if ($v) { return [PSCustomObject]@{ Version = $v; Source = 'metadata' } }
             return [PSCustomObject]@{ Version = $null; Source = 'unknown' }
         }
         'forge' {
-            if ($ServerType.ArgFile -match '(\d+\.\d+(\.\d+)?)-[\d.]+') {
+            $folder = Split-Path -Leaf (Split-Path -Parent $ServerType.ArgFile)
+            # Forge folders start with the Minecraft version: 1.20.1-47.2.0.
+            if ($folder -match '^(\d+\.\d+(\.\d+)?)-\d') {
                 return [PSCustomObject]@{ Version = $Matches[1]; Source = 'argfile' }
             }
-            if ($ServerType.ArgFile -match '(\d+\.\d+(\.\d+)?)') {
-                return [PSCustomObject]@{ Version = $Matches[1]; Source = 'argfile' }
+            # NeoForge encodes it: 21.1.77 is 1.21.1, and 26.1.2.5 is 26.1.2.
+            if ($folder -match '^(\d+)\.(\d+)\.(\d+)') {
+                $parts = if ([int]$Matches[1] -ge 26) { @($Matches[1], $Matches[2], $Matches[3]) } else { @('1', $Matches[1], $Matches[2]) }
+                if ($parts[2] -eq '0') { $parts = $parts[0..1] }
+                return [PSCustomObject]@{ Version = ($parts -join '.'); Source = 'argfile' }
             }
             return [PSCustomObject]@{ Version = $null; Source = 'unknown' }
         }
@@ -375,9 +412,53 @@ function Find-InstalledJavaRuntimes {
 
 function Select-BestJava {
     param([int]$RequiredMajor, $Installed)
-    $ok = $Installed | Where-Object { $_.Major -ge $RequiredMajor } | Sort-Object Major
-    if ($ok) { return $ok[0] }   # closest version that still satisfies the minimum
-    return $null
+    $ok = @($Installed | Where-Object { $_.Major -ge $RequiredMajor } | Sort-Object Major)
+    if ($ok.Count -eq 0) { return $null }
+    return $ok[0]   # closest version that still satisfies the minimum
+}
+
+# Find a Java for this server, asking for a path only when none fits.
+function Resolve-Java {
+    param([string]$McVersion, [string]$ServerJar)
+    $required = Get-RequiredJavaMajor -McVersion $McVersion
+    if (-not $required) {
+        Write-Warn2 "  Java version check skipped; using the java command on PATH."
+        $onPath = Get-Command java -ErrorAction SilentlyContinue
+        if ($onPath) { return [PSCustomObject]@{ Path = $onPath.Source; Major = (Get-JavaMajorVersion -JavaExe $onPath.Source) } }
+        $required = 8
+    }
+
+    $installed = Find-InstalledJavaRuntimes
+    $java = Select-BestJava -RequiredMajor $required -Installed $installed
+    if (-not $java) {
+        Write-Bad "  No installed Java runtime satisfies Java $required+."
+        if ($installed) {
+            Write-Host "  Found on this system:" -ForegroundColor White
+            $installed | ForEach-Object { Write-Host "    Java $($_.Major)  $($_.Path)" -ForegroundColor DarkGray }
+        }
+        else {
+            Write-Host "  No Java installation found in the usual locations." -ForegroundColor White
+        }
+        Write-Host ""
+        $manualPath = ([string](Read-Host "  Paste a java.exe path if it is installed elsewhere (or leave blank to exit)")).Trim('" ')
+        if (-not $manualPath -or -not (Test-Path $manualPath)) {
+            Write-Bad "  Install Java $required (for example, https://adoptium.net) and re-run this script."
+            exit 1
+        }
+        $java = [PSCustomObject]@{ Path = $manualPath; Major = (Get-JavaMajorVersion -JavaExe $manualPath) }
+        if ($java.Major -lt $required) {
+            Write-Bad "  Java $($java.Major) does not meet the Java $required+ requirement."
+            exit 1
+        }
+    }
+
+    Write-Good "  Java $($java.Major) ready"
+    Write-Host "  $($java.Path)" -ForegroundColor DarkGray
+    $max = Get-MaxJavaMajor -McVersion $McVersion -ServerJar $ServerJar
+    if ($max -and $java.Major -gt $max) {
+        Write-Warn2 "  Minecraft $McVersion may not start on Java $($java.Major). If it fails, install Java $required."
+    }
+    return $java
 }
 #endregion
 
@@ -391,6 +472,23 @@ function Get-TotalSystemRamMB {
     catch { return $null }
 }
 
+# What can be allocated right now: the lower of free RAM and free commit space.
+function Get-FreeSystemRamMB {
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem
+        return [Math]::Floor([Math]::Min($os.FreePhysicalMemory, $os.FreeVirtualMemory) / 1KB)
+    }
+    catch { return $null }
+}
+
+# The full heap is claimed at launch, so leave room for Windows and the game.
+function Get-SuggestedRamMB {
+    param([int]$TotalMB, $FreeMB)
+    $target = [Math]::Min(8192, $TotalMB * 0.4)
+    if ($FreeMB) { $target = [Math]::Min($target, $FreeMB * 0.8) }
+    return [int][Math]::Max(1024, [Math]::Floor($target / 512) * 512)
+}
+
 function Format-RamMB {
     param([int]$MB)
     if ($MB -ge 1024 -and ($MB % 1024) -eq 0) { return "$($MB / 1024)G" }
@@ -399,7 +497,7 @@ function Format-RamMB {
 
 function Convert-RamToMB {
     param([string]$Text)
-    if ($Text -match '^(\d+)\s*([MmGg])$') {
+    if ($Text -match '^(\d{1,7})\s*([MmGg])$') {
         $n = [int]$Matches[1]
         if ($Matches[2] -match '[Gg]') { return $n * 1024 }
         return $n
@@ -410,12 +508,14 @@ function Convert-RamToMB {
 
 #region Setup wizard
 
-function Invoke-SetupWizard {
-    Write-Brand -Title 'MINECRAFT SERVER SETUP'
-    Write-Host "  Let's get your server ready to launch." -ForegroundColor White
+# Returns the server's name (its jar, or the Forge version) and its type.
+function Select-Server {
+    $forge = Get-ForgeInstall
+    if ($forge) {
+        Write-StatusRow 'Detected' $forge.Name Cyan
+        if (Read-YesNo -Prompt 'Use this installation?' -Default $true) { return @{ Name = $forge.Name; Type = $forge } }
+    }
 
-    # Pick the server jar.
-    Write-Section '1 / 5  Server file' 'Choose the runnable server jar in this folder.'
     $jars = Find-CandidateJars
     $serverJar = $null
     if ($jars.Count -eq 1) {
@@ -435,91 +535,61 @@ function Invoke-SetupWizard {
     }
     else {
         Write-Warn2 "  No server jars were found in this folder."
+        if (Get-ChildItem -Path $ServerRoot -Filter '*installer*.jar' -File) {
+            Write-Host "  Forge and NeoForge: run the installer, choose 'Install server' and this folder," -ForegroundColor White
+            Write-Host "  then start this script again." -ForegroundColor White
+        }
     }
     while (-not $serverJar -or -not (Test-Path (Join-Path $ServerRoot $serverJar))) {
-        $serverJar = Read-Host "  Enter the filename of your server .jar file"
-        if ($serverJar -and ($serverJar -notlike '*.jar')) { $serverJar += '.jar' }
+        $serverJar = Read-Host "  Enter the filename of your server .jar file (or leave blank to exit)"
+        if (-not $serverJar) { exit 1 }
+        if ($serverJar -notlike '*.jar') { $serverJar += '.jar' }
         if (-not (Test-Path (Join-Path $ServerRoot $serverJar))) {
             Write-Bad "  File `"$serverJar`" was not found."
             $serverJar = $null
         }
     }
+    return @{ Name = $serverJar; Type = (Get-ServerType -JarPath (Join-Path $ServerRoot $serverJar)) }
+}
+
+function Invoke-SetupWizard {
+    Write-Brand -Title 'MINECRAFT SERVER SETUP'
+    Write-Host "  Let's get your server ready to launch." -ForegroundColor White
+
+    # Pick the server jar.
+    Write-Section '1 / 5  Server file' 'Choose the runnable server jar in this folder.'
+    $server = Select-Server
+    $serverJar = $server.Name
+    $serverType = $server.Type
 
     # Work out the server type and runtime requirements.
     Write-Section '2 / 5  Runtime check' 'Detecting server type, Minecraft version, and Java.'
-    $serverType = Get-ServerType -JarPath (Join-Path $ServerRoot $serverJar)
     $versionInfo = Get-McVersionDetection -ServerType $serverType -JarPath (Join-Path $ServerRoot $serverJar)
     $mcVersion = $versionInfo.Version
-    $reqJava = Get-RequiredJavaMajor -McVersion $mcVersion
 
     Write-StatusRow 'Server type' $serverType.Type
     if ($mcVersion) {
-        Write-StatusRow 'Minecraft' "$mcVersion  (Java $reqJava+)"
+        Write-StatusRow 'Minecraft' "$mcVersion  (Java $(Get-RequiredJavaMajor -McVersion $mcVersion)+)"
         if ($versionInfo.Source -eq 'filename') {
             Write-Warn2 '  Version was inferred from the filename; metadata was not available.'
         }
     }
     else { Write-Warn2 '  Minecraft version could not be detected from this jar.' }
 
-    $javaPath = $null
-    $javaMajor = $null
-    if ($reqJava) {
-        $installed = Find-InstalledJavaRuntimes
-        $best = Select-BestJava -RequiredMajor $reqJava -Installed $installed
-        if ($best) {
-            Write-Good "  Java $($best.Major) ready"
-            Write-Host "  $($best.Path)" -ForegroundColor DarkGray
-            $javaPath = $best.Path
-            $javaMajor = $best.Major
-        }
-        else {
-            Write-Bad "  No installed Java runtime satisfies Java $reqJava+."
-            if ($installed) {
-                Write-Host "  Found on this system:" -ForegroundColor White
-                $installed | ForEach-Object { Write-Host "    Java $($_.Major)  $($_.Path)" -ForegroundColor DarkGray }
-            }
-            else {
-                Write-Host "  No Java installation found in the usual locations." -ForegroundColor White
-            }
-            Write-Host ""
-            $manualPath = Read-Host "  Paste a java.exe path if it is installed elsewhere (or leave blank to exit)"
-            if ($manualPath -and (Test-Path $manualPath)) {
-                $manualMajor = Get-JavaMajorVersion -JavaExe $manualPath
-                if ($manualMajor -ge $reqJava) {
-                    Write-Good "  Java $manualMajor ready"
-                    Write-Host "  $manualPath" -ForegroundColor DarkGray
-                    $javaPath = $manualPath
-                    $javaMajor = $manualMajor
-                }
-                else {
-                    Write-Bad "  Java $manualMajor does not meet the Java $reqJava+ requirement."
-                    Wait-ForEnter -Prompt 'Press Enter to exit'
-                    exit 1
-                }
-            }
-            else {
-                Write-Bad "  Install Java $reqJava (for example, https://adoptium.net) and re-run this script."
-                Wait-ForEnter -Prompt 'Press Enter to exit'
-                exit 1
-            }
-        }
-    }
-    else {
-        Write-Warn2 "  Java version check skipped; using the java command on PATH."
-        $onPath = Get-Command java -ErrorAction SilentlyContinue
-        if ($onPath) {
-            $javaPath = $onPath.Source
-            $javaMajor = Get-JavaMajorVersion -JavaExe $javaPath
-        }
-    }
+    $java = Resolve-Java -McVersion $mcVersion -ServerJar $serverJar
+    $javaPath = $java.Path
+    $javaMajor = $java.Major
 
     # Set memory limits.
     Write-Section '3 / 5  Memory' 'Choose how much RAM the server may use.'
     $totalRam = Get-TotalSystemRamMB
     $suggestedMax = $null
+    $freeRam = $null
     if ($totalRam) {
-        $suggestedMax = [Math]::Round(($totalRam * 0.7) / 512) * 512
-        Write-StatusRow 'System memory' "$([Math]::Round($totalRam/1024,1))G  |  suggested max $(Format-RamMB $suggestedMax)"
+        $freeRam = Get-FreeSystemRamMB
+        $suggestedMax = Get-SuggestedRamMB -TotalMB $totalRam -FreeMB $freeRam
+        $freeLabel = if ($freeRam) { "  |  $([Math]::Round($freeRam/1024,1))G free now" } else { '' }
+        Write-StatusRow 'System memory' "$([Math]::Round($totalRam/1024,1))G$freeLabel  |  suggested max $(Format-RamMB $suggestedMax)"
     }
     do {
         $prompt = if ($suggestedMax) { "  Maximum RAM [$(Format-RamMB $suggestedMax)]" } else { "  Maximum RAM (e.g. 4G)" }
@@ -532,6 +602,9 @@ function Invoke-SetupWizard {
             $maxRamMB = $null
         }
     } while (-not $maxRamMB)
+    if ($freeRam -and $maxRamMB -gt $freeRam) {
+        Write-Warn2 "  Only $([Math]::Round($freeRam/1024,1))G is free right now. The server may fail to start until you close other programs."
+    }
 
     $in = Read-Host "  Initial RAM [$(Format-RamMB $maxRamMB)]"
     if ($in -eq '') { $iniRamMB = $maxRamMB }
@@ -776,15 +849,14 @@ function Get-LaunchArgs {
     # $null/empty means no extra flags at all (the "skip" wizard choice) -
     # jvmFlags is always an explicit, fully-formed decision made at setup
     # time now, not a silent built-in default.
-    $jvmFlags = if ($Config.jvmFlags) { $Config.jvmFlags -split ' ' } else { @() }
+    # Split on spaces outside quotes, so -Dlog="C:\My Dir\x.xml" stays whole.
+    $jvmFlags = @([regex]::Matches([string]$Config.jvmFlags, '(?:[^\s"]|"[^"]*")+') | ForEach-Object { $_.Value.Replace('"', '') })
     $heap = @("-Xms$($Config.iniRam)", "-Xmx$($Config.maxRam)")
     $guiFlag = if ($Config.gui) { @() } else { @('--nogui') }
 
     switch ($Config.serverType) {
         'forge' {
-            $serverType = Get-ServerType -JarPath (Join-Path $ServerRoot $Config.serverJar)
-            if (-not $serverType.ArgFile) { throw "Forge/NeoForge argfile not found - has the install layout changed?" }
-            $argFileRel = Resolve-Path $serverType.ArgFile -Relative
+            $argFileRel = Resolve-Path (Get-ForgeInstall).ArgFile -Relative
             return $heap + $jvmFlags + @('@user_jvm_args.txt', "@$argFileRel") + $guiFlag
         }
         default {
@@ -820,9 +892,12 @@ function Send-WebhookMessage {
     }
 }
 
+# Matches only the untouched default messages that older versions saved.
+$OldWebhookDefault = '(?i)^[`\s]*(?:\\u[0-9a-f]{4}|[^\x00-\x7F])*\s*(?:the )?server (?:starting\.\.\.|has started\.|has stopped\.)[`\s]*$'
+
 function Get-WebhookStartMessage {
     param($Config)
-    if ($Config.webhookStart -and $Config.webhookStart -notmatch '(?i)server (starting\.\.\.|has started)') {
+    if ($Config.webhookStart -and $Config.webhookStart -notmatch $OldWebhookDefault) {
         return $Config.webhookStart
     }
     return "The server is coming online.`n`n**Server**  ``$($Config.serverJar)```n**Minecraft**  ``$($Config.mcVersion)```n**Memory**  ``$($Config.maxRam)``"
@@ -832,7 +907,7 @@ function Get-WebhookStopMessage {
     param($Config, [int]$ExitCode)
     $exitState = Get-ExitState -ExitCode $ExitCode
     $state = $exitState.Label
-    if ($Config.webhookStop -and $Config.webhookStop -notmatch '(?i)server has stopped\.') {
+    if ($Config.webhookStop -and $Config.webhookStop -notmatch $OldWebhookDefault) {
         return "$($Config.webhookStop)`n`n**Status**  ``$state```n**Exit code**  ``$ExitCode``"
     }
     return "$($exitState.Message)`n`n**Server**  ``$($Config.serverJar)```n**Exit code**  ``$ExitCode``"
@@ -959,7 +1034,8 @@ function Import-LegacyConfig {
         if (-not $values.serverName -or -not (Test-Path (Join-Path $ServerRoot $values.serverName))) { return $null }
 
         $serverJar = $values.serverName
-        $serverType = Get-ServerType -JarPath (Join-Path $ServerRoot $serverJar)
+        $serverType = Get-ForgeInstall
+        if (-not $serverType) { $serverType = Get-ServerType -JarPath (Join-Path $ServerRoot $serverJar) }
         $mcVersion = Get-DetectedMcVersion -ServerType $serverType -JarPath (Join-Path $ServerRoot $serverJar)
         $javaPath = $null
         $requiredJava = Get-RequiredJavaMajor -McVersion $mcVersion
@@ -998,23 +1074,94 @@ function Import-LegacyConfig {
     }
 }
 
+function Read-Config {
+    $text = [string](Get-Content $ConfigPath -Raw -Encoding UTF8)
+    try { $cfg = $text | ConvertFrom-Json }
+    catch {
+        $where = ''
+        if ($_.Exception.Message -match '\((\d+)\):') {
+            $offset = [Math]::Min([int]$Matches[1], $text.Length)
+            $where = " near line $(($text.Substring(0, $offset) -split "`n").Count)"
+        }
+        throw "config\StartupScript.json is not valid JSON$where. Look for a missing comma or quote."
+    }
+    if (-not $cfg) { throw 'config\StartupScript.json is empty. Delete it to run setup again.' }
+    foreach ($name in 'serverJar', 'serverType', 'mcVersion', 'javaPath') {
+        if (-not $cfg.PSObject.Properties[$name]) { $cfg | Add-Member -NotePropertyName $name -NotePropertyValue $null }
+    }
+    return $cfg
+}
+
 function Get-Config {
     if (-not (Test-Path $ConfigPath)) {
         $legacy = Import-LegacyConfig
         if ($legacy) { return $legacy }
         return Invoke-SetupWizard
     }
-    $cfg = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+    $cfg = Read-Config
     if ($cfg.configVersion -ne $ConfigVersion) {
         Write-Warn2 "Config schema is outdated - running setup again."
         Start-Sleep -Seconds 1
         return Invoke-SetupWizard
     }
-    if (-not $cfg.javaPath -or -not (Test-Path $cfg.javaPath)) {
-        Write-Warn2 "Configured Java path is missing - re-running setup."
-        return Invoke-SetupWizard
-    }
     return $cfg
+}
+
+# Server and Java updates move files. Refresh only the settings that depend on
+# them, so memory, flags, webhook and restart choices survive.
+function Update-Config {
+    param($Config)
+    $before = $Config | ConvertTo-Json -Depth 5
+    $oldName = $Config.serverJar
+
+    $type = $null
+    if ($Config.serverType -eq 'forge') {
+        $type = Get-ForgeInstall
+        if ($type) { $Config.serverJar = $type.Name }
+    }
+    elseif ($oldName -and (Test-Path (Join-Path $ServerRoot $oldName))) {
+        $type = Get-ServerType -JarPath $oldName
+    }
+    if (-not $type) {
+        Write-Warn2 "  Server '$oldName' is no longer here. Choose its replacement; your other settings are kept."
+        $server = Select-Server
+        $Config.serverJar = $server.Name
+        $type = $server.Type
+    }
+    $Config.serverType = $type.Type
+
+    $detected = Get-McVersionDetection -ServerType $type -JarPath (Join-Path $ServerRoot $Config.serverJar)
+    $versionChanged = $false
+    # A filename is only a guess, so it never overrides the version of a jar that has not changed.
+    if ($Config.serverJar -ne $oldName -or ($detected.Version -and $detected.Source -ne 'filename')) {
+        $versionChanged = $detected.Version -ne $Config.mcVersion
+        $Config.mcVersion = $detected.Version
+    }
+
+    $javaMajor = if ($Config.javaPath -and (Test-Path $Config.javaPath)) { Get-JavaMajorVersion -JavaExe $Config.javaPath }
+    if (-not $javaMajor -or ($versionChanged -and $javaMajor -lt (Get-RequiredJavaMajor -McVersion $Config.mcVersion))) {
+        Write-Warn2 '  The saved Java is missing or too old for this server. Finding another.'
+        $Config.javaPath = (Resolve-Java -McVersion $Config.mcVersion -ServerJar $Config.serverJar).Path
+    }
+
+    $after = $Config | ConvertTo-Json -Depth 5
+    if ($after -ne $before) {
+        $after | Set-Content -Path $ConfigPath -Encoding UTF8
+        Write-Good '  Configuration updated. Your other settings were kept.'
+        Start-Sleep -Seconds 3
+    }
+    return $Config
+}
+
+# START.bat pauses on a failing exit code, so the message stays readable.
+trap {
+    Write-Host ""
+    Write-Bad "  $($_.Exception.Message)"
+    # Our own throws explain themselves. Anything else needs a line to report.
+    if ($_.FullyQualifiedErrorId -ne $_.Exception.Message) {
+        Write-Host "  (core.ps1 line $($_.InvocationInfo.ScriptLineNumber))" -ForegroundColor DarkGray
+    }
+    exit 1
 }
 
 $Host.UI.RawUI.WindowTitle = 'Checking dependencies...'
@@ -1022,16 +1169,12 @@ Invoke-SelfUpdateCheck -Interactive
 $config = Get-Config
 Confirm-Eula
 
-if (-not (Test-Path (Join-Path $ServerRoot $config.serverJar))) {
-    Write-Bad "Configured server jar '$($config.serverJar)' no longer exists. Re-running setup."
-    $config = Invoke-SetupWizard
-}
-
 $restartCount = 0
 $restartTimestamps = New-Object System.Collections.Generic.List[datetime]
-$javaMajor = Get-JavaMajorVersion -JavaExe $config.javaPath
 
 while ($true) {
+    $config = Update-Config -Config $config
+    $javaMajor = Get-JavaMajorVersion -JavaExe $config.javaPath
     $launchArgs = Get-LaunchArgs -Config $config
     $Host.UI.RawUI.WindowTitle = "$($config.serverJar) | Restarts: $restartCount"
 
@@ -1040,17 +1183,25 @@ while ($true) {
     Send-WebhookMessage -Url $config.webhookUrl -Message (Get-WebhookStartMessage -Config $config) `
         -Title "$([char]::ConvertFromUtf32(0x1F7E2)) Server starting" -Color 5763719
 
-    $javaExe = if ($config.javaPath) { $config.javaPath } else { 'java' }
-    & $javaExe @launchArgs
+    & $config.javaPath @launchArgs
     $exitCode = $LASTEXITCODE
-    $launchArgs = $null
-    $javaExe = $null
 
     Send-WebhookMessage -Url $config.webhookUrl -Message (Get-WebhookStopMessage -Config $config -ExitCode $exitCode) `
         -Title "$([char]::ConvertFromUtf32(0x1F534)) Server stopped" -Color 15548997
     $exitState = Get-ExitState -ExitCode $exitCode
     Write-Section 'Server stopped' "Process exited with code $exitCode."
     Write-Host ("  {0}" -f $exitState.Message) -ForegroundColor $exitState.Color
+
+    # Pick up edits made while the server was running.
+    try {
+        $reloaded = Read-Config
+        if ($reloaded.configVersion -ne $ConfigVersion) { throw 'config\StartupScript.json has a different configVersion.' }
+        $config = $reloaded
+    }
+    catch {
+        Write-Warn2 "  $($_.Exception.Message) Keeping the previous settings."
+        Start-Sleep -Seconds 3
+    }
 
     if (-not $config.autoRestart) {
         Write-Host "  Automatic restart is disabled." -ForegroundColor DarkGray

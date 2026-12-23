@@ -3,7 +3,7 @@ setlocal
 title Checking dependencies...
 
 REM ============================================================
-REM  mc-startup-script launcher (v2.3.4)
+REM  mc-startup-script launcher (v2.3.5)
 REM  This file only bootstraps config\core.ps1, which holds all
 REM  the actual logic. Distribute just this .bat - it fetches the
 REM  core script itself on first run.
@@ -31,4 +31,6 @@ if not exist "%coreScript%" (
 )
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%coreScript%"
-exit /b %errorlevel%
+set "exitCode=%errorlevel%"
+if not "%exitCode%"=="0" pause
+exit /b %exitCode%
