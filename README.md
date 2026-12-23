@@ -50,8 +50,10 @@ No need to restart the script.
   ![Screenshot of the EULA acceptance dialogue](https://raw.githubusercontent.com/GarnServo/mc-startup-script/main/imgs/EULA.png)
   #### Server Start-up
   ![Screenshot of the server startup text](https://raw.githubusercontent.com/GarnServo/mc-startup-script/main/imgs/Server-Start.png)
-  #### Server Stop
-  ![Screenshot of the server stop text](https://raw.githubusercontent.com/GarnServo/mc-startup-script/main/imgs/Server-Stop.png)
+  #### Server Stop and Menu
+  ![Screenshot of the server stop text and the menu](https://raw.githubusercontent.com/GarnServo/mc-startup-script/main/imgs/Server-Stop.png)
+  #### How Friends Can Join
+  ![Screenshot of the page showing how friends can join](https://raw.githubusercontent.com/GarnServo/mc-startup-script/main/imgs/Join-Help.png)
 </details>
 
 
